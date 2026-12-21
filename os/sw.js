@@ -14,7 +14,7 @@
    milliseconds quicker and would be wrong on the day it mattered.
    =========================================================================== */
 
-var CACHE = "fnwc-v1";
+var CACHE = "fnwc-v2";
 var ASSETS = ["./", "./index.html", "./fnwc-sync.js", "./fnwc-firebase-config.js",
               "./manifest.webmanifest"];
 

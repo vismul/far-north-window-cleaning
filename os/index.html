@@ -404,6 +404,7 @@ if ("serviceWorker" in navigator) {
     }
     load();
     fn(db);
+    topUpPlans(db);
     try {
       localStorage.setItem(KEY, JSON.stringify(db));
       return true;
@@ -680,6 +681,11 @@ if ("serviceWorker" in navigator) {
 
   function render() {
     load();
+    /* Keeps every recurring customer booked a couple of months ahead. Done on
+       each draw so a phone left open for a week still rolls forward. */
+    if (canStore && topUpPlans(db)) {
+      try { localStorage.setItem(KEY, JSON.stringify(db)); } catch (e) {}
+    }
     drawNav();
     var n = NAV.filter(function (x) { return x.id === view; })[0];
     $("#title").textContent = n ? n.label : "FNWC";
@@ -1163,15 +1169,25 @@ if ("serviceWorker" in navigator) {
       (isNew ? '<label class="f"><span>Book the next ones too</span>' +
         '<select class="in" id="jf_repeat">' +
           '<option value="0">Just this one</option>' +
+          '<option value="d7">Weekly, ongoing</option>' +
+          '<option value="d14">Fortnightly, ongoing</option>' +
+          '<option value="d28">Every 4 weeks, ongoing</option>' +
           '<option value="3">Every 3 months, next 4 visits</option>' +
           '<option value="6">Every 6 months, next 2 visits</option>' +
           '<option value="12">Once a year, next 2 visits</option>' +
-        "</select></label>" : "");
+        "</select></label>" : "") +
+      /* A visit from a recurring plan: the change can be for this clean only,
+         or carried through to every visit after it (and the plan itself). */
+      (!isNew && j.planId ? field("Apply changes to", "jf_scope", "select",
+          [["one", "This clean only"], ["after", "This clean and every one after"]], "one") +
+          '<div class="tiny" style="margin:-6px 0 12px">Moving the date with "every one after" shifts the ' +
+          "whole plan by the same number of days - e.g. Tuesdays become Thursdays.</div>" : "");
 
     openSheet(isNew ? "New job" : "Edit job", h, [
       { label: "Cancel", on: closeSheet },
       { label: "Save", cls: "p", on: function () {
-          var repeated = 0;
+          var repeated = 0, scoped = "";
+          var repWord = { d7: "weekly", d14: "fortnightly", d28: "every 4 weeks" }[val("jf_repeat")] || "";
           var cid = val("jf_cust");
           var newName = val("jf_name");
           if (!cid && !newName) { toast("Who is it for?"); document.getElementById("jf_name").focus(); return; }
@@ -1197,14 +1213,29 @@ if ("serviceWorker" in navigator) {
             };
             if (!isNew) rec.actualMin = int("jf_act");
 
-            if (isNew) {
+            var rep = val("jf_repeat");
+            if (isNew && rep.charAt(0) === "d") {
+              /* An ongoing plan, starting with this job as visit 0. The
+                 rest are booked by topUpPlans when this commit saves. */
+              var pc = custIn(f, cid);
+              startPlan(f, pc, parseInt(rep.slice(1), 10) || 14, rec.date, {
+                slot: rec.slot, time: rec.time, services: rec.services, price: rec.price,
+                estMin: rec.estMin, travelMin: rec.travelMin, km: rec.km, suburb: rec.suburb
+              });
+              rec.id = pc.planId + "-0";
+              rec.planId = pc.planId;
+              rec.planN = 0;
+              pc.planSeq = 0;
+              f.jobs.push(rec);
+              repeated = -1;
+            } else if (isNew) {
               rec.id = uid();
               f.jobs.push(rec);
 
               /* The whole cycle in one go. Each repeat is the same job moved
                  on by the interval, and the customer's cycle is set to match
                  so the rebook chaser stays consistent with what is booked. */
-              var every = parseInt(val("jf_repeat"), 10) || 0;
+              var every = parseInt(rep, 10) || 0;
               if (every > 0) {
                 var howMany = every <= 3 ? 3 : 1;      /* plus the one just made */
                 for (var n = 1; n <= howMany; n++) {
@@ -1223,11 +1254,32 @@ if ("serviceWorker" in navigator) {
               }
             } else {
               f.jobs.forEach(function (x) { if (x.id === j.id) Object.assign(x, rec); });
+
+              /* Carry the change through the rest of the plan. */
+              if (j.planId && val("jf_scope") === "after") {
+                var shift = daysBetween(j.date, rec.date) || 0;
+                var carry = { slot: rec.slot, time: rec.time, services: rec.services, price: rec.price,
+                              estMin: rec.estMin, travelMin: rec.travelMin, km: rec.km, suburb: rec.suburb };
+                f.jobs.forEach(function (x) {
+                  if (x.planId === j.planId && x.id !== j.id && x.status === "scheduled" &&
+                      +x.planN > +j.planN) {
+                    Object.assign(x, carry);
+                    if (shift) x.date = addDays(x.date, shift);
+                  }
+                });
+                var pcu = f.customers.filter(function (x) { return x.planId === j.planId; })[0];
+                if (pcu) {
+                  if (shift) pcu.planAnchor = addDays(pcu.planAnchor, shift);
+                  pcu.planJob = Object.assign({}, pcu.planJob || {}, carry);
+                }
+                scoped = shift ? "Moved this and every clean after" : "Updated this and every clean after";
+              }
             }
           });
           if (ok) {
             closeSheet();
-            toast(!isNew ? "Saved"
+            toast(!isNew ? (scoped || "Saved")
+              : repeated === -1 ? "Booked in - " + repWord + " from now on"
               : repeated ? "Booked in, plus the next " + repeated
               : "Job booked in");
             render();
@@ -1487,6 +1539,234 @@ if ("serviceWorker" in navigator) {
 
   /* ------------------------------------------------------------ CUSTOMERS */
 
+  /* ------------------------------------------------------ RECURRING PLANS
+     A customer on a plan (weekly, fortnightly, every 4 weeks) gets their
+     visits booked in automatically, a couple of months ahead, so a regular
+     never has to be remembered - they are just in the diary.
+
+     The plan lives on the customer:
+       planEvery   days between cleans (7, 14, 28)
+       planAnchor  date of visit 0 - visit n falls on anchor + n * planEvery
+       planId      the series; visit n is the job with id planId + "-" + n
+       planSeq     the highest visit number already booked
+       planJob     what each visit is: slot, services, price, minutes
+       planPaused  true while on hold
+
+     Ids are worked out rather than random, so if the phone and the PC both
+     book the same visit at once they write the same record and sync merges
+     it into one. Once a visit number is booked it is never booked again, so a
+     visit you delete stays deleted. Monthly cycles (freqMonths) are separate
+     and work exactly as before.
+     --------------------------------------------------------------------- */
+
+  var PLAN_EVERY = [["7", "Weekly"], ["14", "Fortnightly"], ["28", "Every 4 weeks"]];
+  var PLAN_AHEAD_DAYS = 56;
+
+  function isPlan(c) { return !!(c && +c.planEvery > 0 && c.planId && c.planAnchor); }
+  function planName(c) {
+    var e = String(+c.planEvery);
+    var hit = PLAN_EVERY.filter(function (p) { return p[0] === e; })[0];
+    return hit ? hit[1] : "Every " + e + " days";
+  }
+  function slotName(id, time) {
+    if (time) return "at " + FNWCSlots.fmtTime(time);
+    var s = FNWCSlots.SLOTS.filter(function (x) { return x.id === id; })[0];
+    return s ? s.label.toLowerCase() : "anytime";
+  }
+  /* Booked visits still to come in this customer's current plan. */
+  function planUpcoming(f, c, from) {
+    if (!isPlan(c)) return [];
+    from = from || todayISO();
+    return f.jobs.filter(function (j) {
+      return j.planId === c.planId && j.status === "scheduled" && (j.date || "") >= from;
+    }).sort(function (a, b) { return a.date.localeCompare(b.date); });
+  }
+
+  function topUpPlans(f) {
+    var today = todayISO(), horizon = addDays(today, PLAN_AHEAD_DAYS), made = 0;
+    var have = {};
+    f.jobs.forEach(function (j) { have[j.id] = 1; });
+    f.customers.forEach(function (c) {
+      if (!isPlan(c) || c.planPaused) return;
+      var every = +c.planEvery;
+      var seq = isFinite(+c.planSeq) ? +c.planSeq : -1;
+      var n = seq + 1;
+      /* Never back-fill the past - a plan that sat untouched for a month
+         picks up from today, not from where it left off. */
+      var behind = Math.ceil(daysBetween(c.planAnchor, today) / every);
+      if (behind > n) n = behind;
+      var t = c.planJob || {};
+      for (var guard = 0; guard < 60; guard++, n++) {
+        var date = addDays(c.planAnchor, every * n);
+        if (date > horizon) break;
+        var id = c.planId + "-" + n;
+        if (!have[id]) {
+          f.jobs.push({
+            id: id, customerId: c.id, date: date,
+            slot: t.slot || "", time: t.time || "",
+            suburb: t.suburb || c.suburb || "", services: t.services || "",
+            price: +t.price || 0, estMin: +t.estMin || 0,
+            travelMin: +t.travelMin || 0, km: +t.km || 0,
+            status: "scheduled", planId: c.planId, planN: n
+          });
+          have[id] = 1;
+          made++;
+        }
+        c.planSeq = n;
+      }
+    });
+    return made;
+  }
+
+  /* Takes the booked, not-yet-done visits of a customer's plan out of the
+     diary from a date on. Done, invoiced and paid visits are never touched. */
+  function dropPlanVisits(f, c, from) {
+    if (!c || !c.planId) return 0;
+    var before = f.jobs.length;
+    f.jobs = f.jobs.filter(function (j) {
+      return !(j.planId === c.planId && j.status === "scheduled" && (j.date || "") >= from);
+    });
+    return before - f.jobs.length;
+  }
+
+  /* Starts (or restarts) a plan from a date. Any visits still booked under
+     the old plan are cleared first and the new series is booked fresh. */
+  function startPlan(f, c, every, startISO, tmpl) {
+    dropPlanVisits(f, c, todayISO());
+    c.planEvery = every;
+    c.planAnchor = startISO;
+    c.planId = "p" + uid();
+    c.planSeq = -1;
+    c.planPaused = false;
+    c.planJob = tmpl;
+    c.freqMonths = 0;           /* booked ahead, so nothing for the rebook chaser */
+  }
+
+  function endPlan(f, c) {
+    dropPlanVisits(f, c, todayISO());
+    ["planEvery", "planAnchor", "planId", "planSeq", "planJob", "planPaused"]
+      .forEach(function (k) { delete c[k]; });
+  }
+
+  /* The "How often" choices on the customer form: booked-ahead plans first,
+     then the old monthly rebook reminders. */
+  function freqOpts(c) {
+    var o = [["0", "One-off"]].concat(PLAN_EVERY.map(function (p) { return ["d" + p[0], p[1] + " (booked in)"]; }));
+    var months = [1, 2, 3, 4, 6, 12];
+    if (c && +c.freqMonths > 0 && months.indexOf(+c.freqMonths) === -1) months.push(+c.freqMonths);
+    months.sort(function (a, b) { return a - b; }).forEach(function (m) {
+      o.push([String(m), m === 1 ? "Monthly (reminder)" : m === 12 ? "Yearly (reminder)" : "Every " + m + " months (reminder)"]);
+    });
+    return o;
+  }
+  function freqVal(c) {
+    if (isPlan(c)) return "d" + (+c.planEvery);
+    return String(+c.freqMonths || 0);
+  }
+
+  function custIn(f, id) { return f.customers.filter(function (x) { return x.id === id; })[0]; }
+
+  /* Set up or change a customer's plan. Saving rebooks every visit from the
+     chosen date on, so this is also how the day of the week is changed. */
+  function planSheet(id, presetEvery) {
+    load();
+    var c = custOf(id);
+    if (!c) return;
+    var had = isPlan(c);
+    var t = c.planJob || {};
+    var next = planUpcoming(db, c)[0];
+    var lastJob = db.jobs.filter(function (j) { return j.customerId === id && j.status !== "cancelled"; })
+                         .sort(function (a, b) { return (b.date || "").localeCompare(a.date || ""); })[0] || {};
+    if (!had) t = { slot: lastJob.slot || "", time: lastJob.time || "", services: lastJob.services || "",
+                    price: lastJob.price || "", estMin: lastJob.estMin || "",
+                    travelMin: lastJob.travelMin || db.settings.travelDefault || 30, km: lastJob.km || "" };
+    var startVal = next ? next.date : addDays(todayISO(), 1);
+
+    var others = db.jobs.filter(function (j) {
+      return j.customerId === id && j.status === "scheduled" && (j.date || "") >= todayISO() &&
+             (!had || j.planId !== c.planId);
+    }).length;
+
+    var slotOpts = [["", "Anytime"]].concat(FNWCSlots.SLOTS.map(function (s) { return [s.id, s.label]; }));
+    if (t.time) slotOpts.push(["@" + t.time, "At " + FNWCSlots.fmtTime(t.time)]);
+
+    var h = "<h3>" + esc(c.name) + "</h3>" +
+      '<div class="sub" style="margin-bottom:12px">' +
+        (had ? (c.planPaused ? "Plan is paused." : planName(c) + " plan, booked " +
+                Math.round(PLAN_AHEAD_DAYS / 7) + " weeks ahead.")
+             : "Every visit gets booked in for you, " + Math.round(PLAN_AHEAD_DAYS / 7) + " weeks ahead.") +
+      "</div>" +
+      field("How often", "pf_every", "select", PLAN_EVERY, presetEvery || c.planEvery || 14) +
+      field(had ? "Next clean (move this to change the day)" : "First clean", "pf_start", "date", null, startVal) +
+      field("What time", "pf_slot", "select", slotOpts, t.time ? "@" + t.time : (t.slot || "")) +
+      field("What you are doing", "pf_serv", "text", null, t.services, ' placeholder="Windows in &amp; out, screens"') +
+      '<div class="grid2">' +
+        field("Price $ each clean", "pf_price", "number", null, t.price, ' inputmode="decimal" step="1"') +
+        field("On site (min)", "pf_est", "number", null, t.estMin, ' inputmode="numeric"') +
+      "</div>" +
+      '<div class="tiny">' + (had
+        ? "Saving rebooks every visit from that date on. To move just one clean, open that job instead. "
+        : "") + "Cleans already done stay as they are." +
+      (others ? " They have " + others + " other booking" + (others === 1 ? "" : "s") +
+                " coming up that will stay put - delete any the plan now covers." : "") + "</div>" +
+      (had ? '<hr class="sep"><div class="wrap">' +
+        (c.planPaused ? "" : '<button class="btn sm" type="button" data-ppause>Pause plan</button>') +
+        '<button class="btn sm d" type="button" data-pstop>Stop plan</button></div>' : "");
+
+    var btns = [{ label: "Cancel", on: closeSheet }];
+    btns.push({ label: had && c.planPaused ? "Resume" : "Save", cls: "p", on: function () {
+      var start = val("pf_start");
+      if (!start) { toast("Pick a date"); return; }
+      if (start < todayISO()) { toast("Pick today or later"); return; }
+      var every = parseInt(val("pf_every"), 10) || 14;
+      var s = val("pf_slot");
+      var tmpl = {
+        slot: s.charAt(0) === "@" ? "" : s,
+        time: s.charAt(0) === "@" ? s.slice(1) : "",
+        services: val("pf_serv"), price: num("pf_price"), estMin: int("pf_est"),
+        travelMin: +t.travelMin || db.settings.travelDefault || 30, km: +t.km || 0,
+        suburb: c.suburb || t.suburb || ""
+      };
+      var ok = commit(function (f) {
+        var x = custIn(f, id);
+        if (x) startPlan(f, x, every, start, tmpl);
+      });
+      if (ok) {
+        closeSheet();
+        load();
+        var cc = custOf(id), first = planUpcoming(db, cc)[0];
+        toast(planName(cc) + (first ? " from " + niceDate(first.date) : "") + " - booked in");
+        render();
+        custSheet(id);
+      }
+    } });
+    openSheet(had ? "Change plan" : "Set up a plan", h, btns);
+    on("[data-ppause]", function () { pausePlanFlow(id); }, $("#sheetBody"));
+    on("[data-pstop]", function () { stopPlanFlow(id); }, $("#sheetBody"));
+  }
+
+  function pausePlanFlow(id) {
+    closeSheet();
+    var c = custOf(id);
+    doWithUndo("Plan paused for " + (c ? c.name : "them"), function (f) {
+      var x = custIn(f, id);
+      if (!x) return;
+      dropPlanVisits(f, x, todayISO());
+      x.planPaused = true;
+    });
+    render();
+  }
+
+  function stopPlanFlow(id) {
+    closeSheet();
+    var c = custOf(id);
+    doWithUndo("Plan stopped for " + (c ? c.name : "them"), function (f) {
+      var x = custIn(f, id);
+      if (x) endPlan(f, x);
+    });
+    render();
+  }
+
   function vCustomers(root) {
     html(root,
       '<input class="in" id="cSearch" type="search" placeholder="Search name or suburb" ' +
@@ -1504,10 +1784,16 @@ if ("serviceWorker" in navigator) {
     } else {
       list.forEach(function (c) {
         var jobs = db.jobs.filter(function (j) { return j.customerId === c.id && j.status !== "cancelled"; });
-        var spent = jobs.reduce(function (s, j) { return s + (+j.price || 0); }, 0);
-        var last = jobs.map(function (j) { return j.date; }).sort().pop();
-        var due = null;
-        if (c.freqMonths && last) due = addDays(last, Math.round(c.freqMonths * 30.4));
+        /* Booked-ahead plan visits are not money yet, and not a "last" clean. */
+        var past = jobs.filter(function (j) { return j.status !== "scheduled" || (j.date || "") <= todayISO(); });
+        var spent = past.reduce(function (s, j) { return s + (+j.price || 0); }, 0);
+        var last = past.map(function (j) { return j.date; }).sort().pop();
+        var due = null, planTag = "";
+        if (isPlan(c)) {
+          var nx = planUpcoming(db, c)[0];
+          planTag = '<div class="tag ' + (c.planPaused ? "warn" : "good") + '" style="margin-top:5px">' +
+            esc(planName(c)) + (c.planPaused ? " &middot; paused" : nx ? " &middot; " + esc(niceDate(nx.date)) : "") + "</div>";
+        } else if (c.freqMonths && last) due = addDays(last, Math.round(c.freqMonths * 30.4));
         var overdue = due && due <= todayISO();
         html(root, '<div class="item" data-cust="' + esc(c.id) + '">' +
           '<div class="rowx"><div style="min-width:0">' +
@@ -1516,7 +1802,7 @@ if ("serviceWorker" in navigator) {
               (last ? " &middot; last " + esc(niceDate(last)) : "") + "</div>" +
           "</div><div class=\"r\"><div style=\"font-weight:700\" class=\"money\">" + money(spent) + "</div>" +
           (due ? '<div class="tag ' + (overdue ? "warn" : "") + '" style="margin-top:5px">' +
-                 (overdue ? "due now" : "due " + esc(niceDate(due))) + "</div>" : "") +
+                 (overdue ? "due now" : "due " + esc(niceDate(due))) + "</div>" : "") + planTag +
           "</div></div></div>");
       });
     }
@@ -1538,8 +1824,9 @@ if ("serviceWorker" in navigator) {
     if (!c) return;
     var jobs = db.jobs.filter(function (j) { return j.customerId === id; })
                       .sort(function (a, b) { return (b.date || "").localeCompare(a.date || ""); });
-    var spent = jobs.filter(function (j) { return j.status !== "cancelled"; })
-                    .reduce(function (s, j) { return s + (+j.price || 0); }, 0);
+    var spent = jobs.filter(function (j) {
+                      return j.status !== "cancelled" && (j.status !== "scheduled" || (j.date || "") <= todayISO());
+                    }).reduce(function (s, j) { return s + (+j.price || 0); }, 0);
 
     var h = "<h3>" + esc(c.name) + "</h3>" +
             '<div class="sub">' + esc(c.suburb || "") + (c.source ? " &middot; " + esc(c.source) : "") + "</div>";
@@ -1554,8 +1841,31 @@ if ("serviceWorker" in navigator) {
     h += '<hr class="sep">' +
       '<div class="q-line"><span>Spent with you</span><b class="money">' + money2(spent) + "</b></div>" +
       '<div class="q-line"><span>Jobs</span><b>' + jobs.length + "</b></div>" +
-      (c.freqMonths ? '<div class="q-line"><span>Wants it every</span><b>' + c.freqMonths + " months</b></div>" : "");
+      (c.freqMonths && !isPlan(c) ? '<div class="q-line"><span>Wants it every</span><b>' + c.freqMonths + " months</b></div>" : "");
     if (c.notes) h += '<div class="sub mt">' + esc(c.notes) + "</div>";
+
+    /* The recurring plan, and the next few visits it has booked. Tapping a
+       visit opens that job, which is where a single clean gets moved. */
+    h += '<hr class="sep"><div class="spread" style="margin-bottom:8px"><b>Cleaning plan</b>' +
+         '<button class="btn sm" type="button" data-plan>' + (isPlan(c) ? "Change plan" : "Make recurring") + "</button></div>";
+    if (isPlan(c)) {
+      var pj = c.planJob || {};
+      h += '<div class="q-line"><span>' + esc(planName(c)) + ", " + esc(slotName(pj.slot, pj.time)) + "</span>" +
+           '<b class="money">' + money(pj.price) + "</b></div>";
+      if (c.planPaused) {
+        h += '<div class="tiny">Paused - nothing is being booked. Change plan to resume.</div>';
+      } else {
+        var up = planUpcoming(db, c).slice(0, 4);
+        h += up.length ? up.map(function (j) {
+          return '<div class="q-line" data-pjob="' + esc(j.id) + '" style="cursor:pointer"><span>' +
+                 esc(niceDate(j.date)) + " &middot; " + esc(slotName(j.slot, j.time)) +
+                 '</span><b class="tiny">Move &rsaquo;</b></div>';
+        }).join("") : '<div class="tiny">Nothing booked yet.</div>';
+      }
+    } else {
+      h += '<div class="tiny">One-off' + (c.freqMonths ? ", rebook reminder every " + c.freqMonths + " months" : "") +
+           ". Make them weekly, fortnightly or 4-weekly and every visit books itself in.</div>";
+    }
 
     /* Everything the follow-up screen has decided about this person, in one
        place and reversible. Without this, turning someone off is a one-way
@@ -1599,6 +1909,9 @@ if ("serviceWorker" in navigator) {
       { label: "Edit", on: function () { closeSheet(); editCustomer(c); } },
       { label: "Delete", cls: "d", on: function () { deleteCustomer(c); } }
     ]);
+
+    on("[data-plan]", function () { closeSheet(); planSheet(id); }, $("#sheetBody"));
+    on("[data-pjob]", function (e) { closeSheet(); jobSheet(e.dataset.pjob); }, $("#sheetBody"));
 
     on("[data-rbon]", function () {
       if (commit(function (f) {
@@ -1690,7 +2003,7 @@ if ("serviceWorker" in navigator) {
       field("Email", "cf_email", "email", null, c.email) +
       '<div class="grid2">' +
         field("Came from", "cf_src", "text", null, c.source) +
-        field("Every (months)", "cf_freq", "number", null, c.freqMonths, ' inputmode="numeric"') +
+        field("How often", "cf_freq", "select", freqOpts(c), freqVal(c)) +
       "</div>" +
       field("Notes", "cf_notes", "textarea", null, c.notes,
         ' placeholder="Gate code, dog, where the tap is..."');
@@ -1700,14 +2013,31 @@ if ("serviceWorker" in navigator) {
       { label: "Save", cls: "p", on: function () {
           var name = val("cf_name");
           if (!name) { toast("Needs a name"); document.getElementById("cf_name").focus(); return; }
+          /* "How often" is either a monthly rebook cycle (a number) or a
+             booked-ahead plan ("d14"). A plan needs a date and a price, so
+             picking a new one opens the plan sheet straight after. */
+          var fq = val("cf_freq");
+          var wantDays = fq.charAt(0) === "d" ? parseInt(fq.slice(1), 10) : 0;
+          var savedId = isNew ? uid() : c.id;
+          var needPlanSheet = false;
           var ok = commit(function (f) {
             var rec = { name: name, phone: val("cf_phone"), email: val("cf_email"),
-                        suburb: val("cf_sub"), source: val("cf_src"),
-                        freqMonths: int("cf_freq"), notes: val("cf_notes") };
-            if (isNew) { rec.id = uid(); f.customers.push(rec); }
+                        suburb: val("cf_sub"), source: val("cf_src"), notes: val("cf_notes") };
+            if (isNew) { rec.id = savedId; rec.freqMonths = 0; f.customers.push(rec); }
             else f.customers.forEach(function (x) { if (x.id === c.id) Object.assign(x, rec); });
+            var x = custIn(f, savedId);
+            if (wantDays) {
+              if (!isPlan(x) || +x.planEvery !== wantDays || x.planPaused) needPlanSheet = true;
+            } else {
+              if (isPlan(x) || x.planPaused) endPlan(f, x);
+              x.freqMonths = parseInt(fq, 10) || 0;
+            }
           });
-          if (ok) { closeSheet(); toast("Saved"); render(); }
+          if (ok) {
+            closeSheet(); render();
+            if (needPlanSheet) planSheet(savedId, wantDays);
+            else toast("Saved");
+          }
         } }
     ]);
   }
