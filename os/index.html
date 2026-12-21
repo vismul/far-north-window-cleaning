@@ -291,7 +291,7 @@ window.FNWC_SYNC_NO_PILL = true;   /* this app draws its own sync button */
 /* Bumped whenever this file changes, so Settings can tell you which build you
    are actually looking at. Worth having: "is it even the new version?" is
    otherwise impossible to answer from a phone. */
-window.FNWC_BUILD = "2026-12-21 recurring plans";
+window.FNWC_BUILD = "2026-12-21b monthly plans";
 
 /* An app on the home screen will otherwise sit on a copy of this page from
    days ago. The worker fetches fresh every time and keeps a copy only for
@@ -968,6 +968,13 @@ if ("serviceWorker" in navigator) {
         : '<div class="tiny mt">Nothing yet. A before and after is worth having if anyone ever ' +
           "queries the job, and it is the best marketing you will get for free.</div>");
 
+    if (c) {
+      h += '<hr class="sep"><div class="spread"><span class="tiny">' +
+           (isPlan(c) ? esc(planName(c)) + (c.planPaused ? " plan, paused" : " plan") : "One-off customer") +
+           '</span><button class="btn sm" type="button" data-jplan>' +
+           (isPlan(c) ? "Change plan" : "Make recurring") + "</button></div>";
+    }
+
     openSheet("Job", h, [
       { label: "Edit", on: function () { closeSheet(); editJob(j); } },
       { label: "Delete", cls: "d", on: function () {
@@ -978,6 +985,8 @@ if ("serviceWorker" in navigator) {
           render();
         } }
     ]);
+
+    on("[data-jplan]", function () { closeSheet(); planSheet(c.id, null, j.id); }, $("#sheetBody"));
 
     (function () {
       var file = document.getElementById("jp_file");
@@ -1172,9 +1181,9 @@ if ("serviceWorker" in navigator) {
           '<option value="d7">Weekly, ongoing</option>' +
           '<option value="d14">Fortnightly, ongoing</option>' +
           '<option value="d28">Every 4 weeks, ongoing</option>' +
-          '<option value="3">Every 3 months, next 4 visits</option>' +
-          '<option value="6">Every 6 months, next 2 visits</option>' +
-          '<option value="12">Once a year, next 2 visits</option>' +
+          '<option value="dm3">Every 3 months, ongoing</option>' +
+          '<option value="dm6">Every 6 months, ongoing</option>' +
+          '<option value="dm12">Once a year, ongoing</option>' +
         "</select></label>" : "") +
       /* A visit from a recurring plan: the change can be for this clean only,
          or carried through to every visit after it (and the plan itself). */
@@ -1187,7 +1196,8 @@ if ("serviceWorker" in navigator) {
       { label: "Cancel", on: closeSheet },
       { label: "Save", cls: "p", on: function () {
           var repeated = 0, scoped = "";
-          var repWord = { d7: "weekly", d14: "fortnightly", d28: "every 4 weeks" }[val("jf_repeat")] || "";
+          var repWord = { d7: "weekly", d14: "fortnightly", d28: "every 4 weeks",
+                          dm3: "every 3 months", dm6: "every 6 months", dm12: "once a year" }[val("jf_repeat")] || "";
           var cid = val("jf_cust");
           var newName = val("jf_name");
           if (!cid && !newName) { toast("Who is it for?"); document.getElementById("jf_name").focus(); return; }
@@ -1218,7 +1228,7 @@ if ("serviceWorker" in navigator) {
               /* An ongoing plan, starting with this job as visit 0. The
                  rest are booked by topUpPlans when this commit saves. */
               var pc = custIn(f, cid);
-              startPlan(f, pc, parseInt(rep.slice(1), 10) || 14, rec.date, {
+              startPlan(f, pc, rep.slice(1), rec.date, {
                 slot: rec.slot, time: rec.time, services: rec.services, price: rec.price,
                 estMin: rec.estMin, travelMin: rec.travelMin, km: rec.km, suburb: rec.suburb
               });
@@ -1545,8 +1555,9 @@ if ("serviceWorker" in navigator) {
      never has to be remembered - they are just in the diary.
 
      The plan lives on the customer:
-       planEvery   days between cleans (7, 14, 28)
-       planAnchor  date of visit 0 - visit n falls on anchor + n * planEvery
+       planEvery   days between cleans (7, 14, 28), or
+       planMonths  months between cleans (3, 6, 12) - one or the other
+       planAnchor  date of visit 0 - visit n falls n intervals after it
        planId      the series; visit n is the job with id planId + "-" + n
        planSeq     the highest visit number already booked
        planJob     what each visit is: slot, services, price, minutes
@@ -1559,12 +1570,24 @@ if ("serviceWorker" in navigator) {
      and work exactly as before.
      --------------------------------------------------------------------- */
 
-  var PLAN_EVERY = [["7", "Weekly"], ["14", "Fortnightly"], ["28", "Every 4 weeks"]];
+  /* Plan keys: a number of days, or "m" and a number of months. */
+  var PLAN_EVERY = [["7", "Weekly"], ["14", "Fortnightly"], ["28", "Every 4 weeks"],
+                    ["m3", "Every 3 months"], ["m6", "Every 6 months"], ["m12", "Once a year"]];
+  function planKey(c) {
+    if (!c) return "";
+    if (+c.planMonths > 0) return "m" + (+c.planMonths);
+    if (+c.planEvery > 0) return String(+c.planEvery);
+    return "";
+  }
+  function planVisitDate(c, n) {
+    return +c.planMonths > 0 ? addMonthsISO(c.planAnchor, +c.planMonths * n)
+                             : addDays(c.planAnchor, +c.planEvery * n);
+  }
   var PLAN_AHEAD_DAYS = 56;
 
-  function isPlan(c) { return !!(c && +c.planEvery > 0 && c.planId && c.planAnchor); }
+  function isPlan(c) { return !!(planKey(c) && c.planId && c.planAnchor); }
   function planName(c) {
-    var e = String(+c.planEvery);
+    var e = planKey(c);
     var hit = PLAN_EVERY.filter(function (p) { return p[0] === e; })[0];
     return hit ? hit[1] : "Every " + e + " days";
   }
@@ -1588,17 +1611,18 @@ if ("serviceWorker" in navigator) {
     f.jobs.forEach(function (j) { have[j.id] = 1; });
     f.customers.forEach(function (c) {
       if (!isPlan(c) || c.planPaused) return;
-      var every = +c.planEvery;
       var seq = isFinite(+c.planSeq) ? +c.planSeq : -1;
-      var n = seq + 1;
       /* Never back-fill the past - a plan that sat untouched for a month
          picks up from today, not from where it left off. */
-      var behind = Math.ceil(daysBetween(c.planAnchor, today) / every);
-      if (behind > n) n = behind;
+      var firstFuture = 0;
+      while (firstFuture < 2000 && planVisitDate(c, firstFuture) < today) firstFuture++;
+      var n = Math.max(seq + 1, firstFuture);
       var t = c.planJob || {};
       for (var guard = 0; guard < 60; guard++, n++) {
-        var date = addDays(c.planAnchor, every * n);
-        if (date > horizon) break;
+        var date = planVisitDate(c, n);
+        /* Book 8 weeks ahead, and always at least the next visit - so a
+           yearly customer still has next year's clean in the diary. */
+        if (date > horizon && n > firstFuture) break;
         var id = c.planId + "-" + n;
         if (!have[id]) {
           f.jobs.push({
@@ -1631,9 +1655,12 @@ if ("serviceWorker" in navigator) {
 
   /* Starts (or restarts) a plan from a date. Any visits still booked under
      the old plan are cleared first and the new series is booked fresh. */
-  function startPlan(f, c, every, startISO, tmpl) {
+  function startPlan(f, c, key, startISO, tmpl) {
     dropPlanVisits(f, c, todayISO());
-    c.planEvery = every;
+    key = String(key || "14");
+    delete c.planEvery; delete c.planMonths;
+    if (key.charAt(0) === "m") c.planMonths = parseInt(key.slice(1), 10) || 3;
+    else c.planEvery = parseInt(key, 10) || 14;
     c.planAnchor = startISO;
     c.planId = "p" + uid();
     c.planSeq = -1;
@@ -1644,7 +1671,7 @@ if ("serviceWorker" in navigator) {
 
   function endPlan(f, c) {
     dropPlanVisits(f, c, todayISO());
-    ["planEvery", "planAnchor", "planId", "planSeq", "planJob", "planPaused"]
+    ["planEvery", "planMonths", "planAnchor", "planId", "planSeq", "planJob", "planPaused"]
       .forEach(function (k) { delete c[k]; });
   }
 
@@ -1660,7 +1687,7 @@ if ("serviceWorker" in navigator) {
     return o;
   }
   function freqVal(c) {
-    if (isPlan(c)) return "d" + (+c.planEvery);
+    if (isPlan(c)) return "d" + planKey(c);
     return String(+c.freqMonths || 0);
   }
 
@@ -1668,7 +1695,7 @@ if ("serviceWorker" in navigator) {
 
   /* Set up or change a customer's plan. Saving rebooks every visit from the
      chosen date on, so this is also how the day of the week is changed. */
-  function planSheet(id, presetEvery) {
+  function planSheet(id, presetEvery, fromJobId) {
     load();
     var c = custOf(id);
     if (!c) return;
@@ -1677,10 +1704,15 @@ if ("serviceWorker" in navigator) {
     var next = planUpcoming(db, c)[0];
     var lastJob = db.jobs.filter(function (j) { return j.customerId === id && j.status !== "cancelled"; })
                          .sort(function (a, b) { return (b.date || "").localeCompare(a.date || ""); })[0] || {};
+    /* Opened from a job: that job is the one the plan copies. */
+    var fromJob = fromJobId ? db.jobs.filter(function (x) { return x.id === fromJobId; })[0] : null;
+    if (fromJob) lastJob = fromJob;
     if (!had) t = { slot: lastJob.slot || "", time: lastJob.time || "", services: lastJob.services || "",
                     price: lastJob.price || "", estMin: lastJob.estMin || "",
                     travelMin: lastJob.travelMin || db.settings.travelDefault || 30, km: lastJob.km || "" };
-    var startVal = next ? next.date : addDays(todayISO(), 1);
+    var startVal = next ? next.date
+      : (fromJob && fromJob.status === "scheduled" && fromJob.date >= todayISO()) ? fromJob.date
+      : addDays(todayISO(), 1);
 
     var others = db.jobs.filter(function (j) {
       return j.customerId === id && j.status === "scheduled" && (j.date || "") >= todayISO() &&
@@ -1692,11 +1724,10 @@ if ("serviceWorker" in navigator) {
 
     var h = "<h3>" + esc(c.name) + "</h3>" +
       '<div class="sub" style="margin-bottom:12px">' +
-        (had ? (c.planPaused ? "Plan is paused." : planName(c) + " plan, booked " +
-                Math.round(PLAN_AHEAD_DAYS / 7) + " weeks ahead.")
-             : "Every visit gets booked in for you, " + Math.round(PLAN_AHEAD_DAYS / 7) + " weeks ahead.") +
+        (had ? (c.planPaused ? "Plan is paused." : planName(c) + " plan. Visits book themselves in ahead.")
+             : "Every visit books itself in - the next 8 weeks, or at least the next clean.") +
       "</div>" +
-      field("How often", "pf_every", "select", PLAN_EVERY, presetEvery || c.planEvery || 14) +
+      field("How often", "pf_every", "select", PLAN_EVERY, presetEvery || planKey(c) || "14") +
       field(had ? "Next clean (move this to change the day)" : "First clean", "pf_start", "date", null, startVal) +
       field("What time", "pf_slot", "select", slotOpts, t.time ? "@" + t.time : (t.slot || "")) +
       field("What you are doing", "pf_serv", "text", null, t.services, ' placeholder="Windows in &amp; out, screens"') +
@@ -1718,7 +1749,7 @@ if ("serviceWorker" in navigator) {
       var start = val("pf_start");
       if (!start) { toast("Pick a date"); return; }
       if (start < todayISO()) { toast("Pick today or later"); return; }
-      var every = parseInt(val("pf_every"), 10) || 14;
+      var every = val("pf_every") || "14";
       var s = val("pf_slot");
       var tmpl = {
         slot: s.charAt(0) === "@" ? "" : s,
@@ -1729,7 +1760,14 @@ if ("serviceWorker" in navigator) {
       };
       var ok = commit(function (f) {
         var x = custIn(f, id);
-        if (x) startPlan(f, x, every, start, tmpl);
+        if (!x) return;
+        startPlan(f, x, every, start, tmpl);
+        /* Made recurring from a booked job on the start date: that job
+           becomes the first visit rather than getting a twin. */
+        var src = fromJob && f.jobs.filter(function (y) { return y.id === fromJob.id; })[0];
+        if (src && src.status === "scheduled" && src.date === start && !src.planId) {
+          src.planId = x.planId; src.planN = 0; x.planSeq = 0;
+        }
       });
       if (ok) {
         closeSheet();
@@ -2017,7 +2055,7 @@ if ("serviceWorker" in navigator) {
              booked-ahead plan ("d14"). A plan needs a date and a price, so
              picking a new one opens the plan sheet straight after. */
           var fq = val("cf_freq");
-          var wantDays = fq.charAt(0) === "d" ? parseInt(fq.slice(1), 10) : 0;
+          var wantDays = fq.charAt(0) === "d" ? fq.slice(1) : "";
           var savedId = isNew ? uid() : c.id;
           var needPlanSheet = false;
           var ok = commit(function (f) {
@@ -2027,7 +2065,7 @@ if ("serviceWorker" in navigator) {
             else f.customers.forEach(function (x) { if (x.id === c.id) Object.assign(x, rec); });
             var x = custIn(f, savedId);
             if (wantDays) {
-              if (!isPlan(x) || +x.planEvery !== wantDays || x.planPaused) needPlanSheet = true;
+              if (!isPlan(x) || planKey(x) !== wantDays || x.planPaused) needPlanSheet = true;
             } else {
               if (isPlan(x) || x.planPaused) endPlan(f, x);
               x.freqMonths = parseInt(fq, 10) || 0;
